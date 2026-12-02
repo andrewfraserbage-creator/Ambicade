@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Game atmosphere maker v0.2.0 (prototype)</title>
+<style>
+  :root { --bg:#0e1116; --panel:#171b22; --line:#262c36; --text:#e6e9ef; --dim:#8a93a3; --drone:#6fa8ff; --bass:#ff8a5c; --grain:#7be0a4; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui,-apple-system,Segoe UI,sans-serif; padding:14px 14px 40px; max-width:640px; margin:0 auto; }
+  h1 { font-size:18px; margin:4px 0 2px; }
+  .sub { color:var(--dim); font-size:13px; margin-bottom:12px; }
+  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:11px 14px; min-height:44px; }
+  button.on { background:#223047; border-color:var(--drone); }
+  #start { width:100%; font-weight:600; background:#1f3a2b; border-color:var(--grain); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0; }
+  .row button { flex:1 1 auto; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:10px 14px 6px; margin:12px 0; }
+  .panel h2 { font-size:13px; letter-spacing:.06em; text-transform:uppercase; margin:2px 0 6px; }
+  .panel.drone h2 { color:var(--drone); } .panel.bass h2 { color:var(--bass); } .panel.grain h2 { color:var(--grain); }
+  label { display:flex; justify-content:space-between; font-size:13px; color:var(--dim); margin-top:6px; }
+  label b { color:var(--text); font-weight:500; font-variant-numeric:tabular-nums; }
+  input[type=range] { width:100%; height:32px; accent-color:var(--drone); }
+  .bass input[type=range] { accent-color:var(--bass); } .grain input[type=range] { accent-color:var(--grain); }
+  canvas { width:100%; height:110px; background:#0a0d12; border:1px solid var(--line); border-radius:10px; display:block; }
+  #status { font-size:12px; color:var(--dim); margin:8px 0; min-height:2.6em; }
+  select { font:inherit; color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:9px 8px; min-height:44px; }
+  .exp .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:8px 0; }
+  .exp .grid label { display:block; margin:0; } .exp .grid select { width:100%; margin-top:3px; }
+  .exp h2 { color:#e6c26b; } #result { font-size:13px; color:var(--dim); margin:8px 0; }
+  .panel.lfo h2 { color:#c79bff; } .lfo input[type=range] { accent-color:#c79bff; }
+  #selftest { font-size:11px; color:var(--dim); white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Game atmosphere maker <span style="color:var(--dim);font-size:13px;font-weight:400">v0.2.0</span></h1>
+<div class="sub">Make looping drones, hums, wind and rumbles for games. Pick a preset, shape it, then render a WAV.</div>
+<button id="start">Start audio</button>
+<div id="status">Tap Start (browsers need a tap before they allow sound). Use headphones or a speaker that can play low notes.</div>
+<canvas id="spec" width="640" height="220"></canvas>
+
+<div class="row" id="presets"></div>
+<div class="sub" style="margin:6px 0 0">Base pitch</div>
+<div class="row" id="roots" style="margin-top:4px"></div>
+<div class="row"><button id="gate" class="on">Sub rumble: on</button><button id="freeze">Freeze texture</button></div>
+
+<div class="panel exp"><h2>Export for your game</h2>
+  <div class="grid">
+    <label>Length<select id="xLen"><option>4</option><option>6</option><option>8</option><option selected>10</option><option>15</option><option>20</option><option>30</option></select></label>
+    <label>Type<select id="xType"><option value="loop" selected>Seamless loop</option><option value="shot">One-shot (fades out)</option></select></label>
+    <label>Sample rate<select id="xRate"><option value="44100" selected>44.1 kHz</option><option value="48000">48 kHz</option></select></label>
+    <label>Bit depth<select id="xBits"><option value="16" selected>16-bit</option><option value="24">24-bit</option></select></label>
+    <label>Channels<select id="xCh"><option value="2" selected>Stereo</option><option value="1">Mono</option></select></label>
+    <label>Loudness<select id="xNorm"><option value="1" selected>Peak at -1 dB</option><option value="0">Leave as is</option></select></label>
+  </div>
+  <button id="render" style="width:100%">Render</button>
+  <div id="result">Nothing rendered yet. Seconds shown are approximate for loops (the loop length is nudged by a few milliseconds so it joins cleanly).</div>
+  <div class="row"><button id="audition" disabled>Play the render (loops)</button><button id="save" disabled>Save as .zip</button></div>
+</div>
+<div id="controls"></div>
+<div id="selftest"></div>
+
+<script id="core" type="text/plain">// core.js - pure DSP for the hybrid Granular + Bass + Drone engine.
+// No browser APIs, so the same text runs in Node (tests) and inside an AudioWorklet.
+(function (root) {
+  const TWO_PI = Math.PI * 2;
+
+  function polyblep(t, dt) {
+    if (t < dt) { t /= dt; return t + t - t * t - 1; }
+    if (t > 1 - dt) { t = (t - 1) / dt; return t * t + t + t + 1; }
+    return 0;
+  }
+
+  class Rng {
+    constructor(seed) { this.s = (seed >>> 0) || 1; }
+    next() {
+      let x = this.s;
+      x ^= x << 13; x >>>= 0;
+      x ^= x >>> 17;
+      x ^= x << 5; x >>>= 0;
+      this.s = x;
+      return x / 4294967296;
+    }
+  }
+
+  // Chamberlin state-variable low-pass
+  class SVF {
+    constructor() { this.low = 0; this.band = 0; this.f = 0.01; this.damp = 1.2; }
+    set(fc, sr, q) {
+      const m = Math.min(fc, sr / 6.5);
+      this.f = 2 * Math.sin(Math.PI * m / sr);
+      this.damp = 1 / q;
+    }
+    run(x) {
+      this.low += this.f * this.band;
+      const high = x - this.low - this.damp * this.band;
+      this.band += this.f * high;
+      return this.low;
+    }
+  }
+
+  const DEFAULTS = {
+    root: 55,            // Hz (A1)
+    // drone
+    droneLevel: 0.55, droneDetune: 9, droneDrift: 0.5, droneCutoff: 900, droneSpread: 0.8,
+    // bass
+    bassLevel: 0.8, subLevel: 0.9, bassCutoff: 380, bassDrive: 2.0, bassGate: 1, glide: 0.08,
+    // granular
+    grainMix: 0.6, grainDensity: 24, grainSize: 0.12, grainPos: 1.2, grainSpray: 0.4,
+    grainPitch: 0, grainPitchSpread: 0.1, grainOctave: 0.25, grainSource: 0.3, freeze: 0,
+    master: 0.7,
+    // slow filter movement (0.2.0)
+    lfoRate: 0.2, lfoDepth: 0, lfoDrone: 1, lfoBass: 1
+  };
+
+  const RATIOS = [1, 1, 2, 2, 3, 4];
+  const CTRL = 32;               // control-rate interval (samples)
+  const WIN_N = 1024;
+  const WIN = new Float32Array(WIN_N + 1);
+  for (let i = 0; i <= WIN_N; i++) WIN[i] = 0.5 - 0.5 * Math.cos(TWO_PI * i / WIN_N);
+
+  class HybridEngine {
+    constructor(sr, maxGrains) {
+      this.sr = sr;
+      this.maxGrains = maxGrains || 96;
+      this.rng = new Rng(20261125);
+      this.p = Object.assign({}, DEFAULTS);
+      this.s = {  // smoothed copies of params
+        droneLevel: this.p.droneLevel, bassLevel: this.p.bassLevel, subLevel: this.p.subLevel,
+        grainMix: this.p.grainMix, master: this.p.master, droneCutoff: this.p.droneCutoff,
+        bassCutoff: this.p.bassCutoff, droneDetune: this.p.droneDetune, grainSource: this.p.grainSource,
+        lfoDepth: this.p.lfoDepth
+      };
+      this.k = 1 - Math.exp(-1 / (0.02 * sr));       // ~20 ms smoothing
+
+      // drone oscillators
+      this.osc = RATIOS.map((r, i) => {
+        const pan = (i % 2 ? 1 : -1) * (0.15 + 0.1 * i);
+        return {
+          ratio: r, phase: this.rng.next(), inc: 0.001,
+          sign: i % 2 ? 1 : -1, spreadK: 0.5 + 0.5 * i / RATIOS.length,
+          lfoPh: this.rng.next(), lfoInc: (0.03 + 0.08 * this.rng.next()) / sr,
+          gl: Math.cos((pan * 0.5 + 0.5) * Math.PI / 2), gr: Math.sin((pan * 0.5 + 0.5) * Math.PI / 2)
+        };
+      });
+      this.fL = new SVF(); this.fR = new SVF();
+      this.bassFilt = new SVF();
+
+      // bass
+      this.bassFreq = this.p.root; this.subPh = 0; this.sawPh = 0; this.env = 0;
+      this.lfoPh = 0;   // slow filter movement
+
+      // granular
+      this.bufLen = Math.floor(sr * 4);
+      this.buf = new Float32Array(this.bufLen);
+      this.w = 0;
+      this.hpState = 0; this.hpA = 1 - Math.exp(-TWO_PI * 90 / sr);
+      const G = this.maxGrains;
+      this.gActive = new Uint8Array(G);
+      this.gPos = new Float64Array(G); this.gInc = new Float64Array(G);
+      this.gAge = new Int32Array(G); this.gLen = new Int32Array(G);
+      this.gL = new Float32Array(G); this.gR = new Float32Array(G);
+      this.activeGrains = 0;
+      this.norm = 1;
+      this.ctrlCount = 0;
+      this.ctrl();
+    }
+
+    setParam(name, v) { if (name in this.p) this.p[name] = v; }
+
+    ctrl() {
+      const p = this.p, s = this.s, sr = this.sr;
+      for (let o = 0; o < this.osc.length; o++) {
+        const os = this.osc[o];
+        const cents = os.sign * s.droneDetune * os.spreadK + Math.sin(TWO_PI * os.lfoPh) * p.droneDrift * 10;
+        os.inc = p.root * os.ratio * Math.pow(2, cents / 1200) / sr;
+      }
+      const q = 0.9;
+      // slow filter movement: one sine LFO, +/-1.5 octaves at full depth; right drone filter runs a quarter turn behind
+      this.lfoPh += p.lfoRate * CTRL / sr; if (this.lfoPh >= 1) this.lfoPh -= 1;
+      const dep = s.lfoDepth * 1.5;
+      const mL = Math.pow(2, dep * p.lfoDrone * Math.sin(TWO_PI * this.lfoPh));
+      const mR = Math.pow(2, dep * p.lfoDrone * Math.sin(TWO_PI * (this.lfoPh + 0.25)));
+      const mB = Math.pow(2, dep * p.lfoBass * Math.sin(TWO_PI * this.lfoPh));
+      this.fL.set(s.droneCutoff * mL * (1 + 0.15 * Math.sin(TWO_PI * this.osc[0].lfoPh)), sr, q);
+      this.fR.set(s.droneCutoff * mR * (1 + 0.15 * Math.sin(TWO_PI * this.osc[1].lfoPh)), sr, q);
+      this.bassFilt.set(s.bassCutoff * mB, sr, 1.1);
+      const gk = 1 - Math.exp(-CTRL / (Math.max(0.005, p.glide) * sr));
+      this.bassFreq += (p.root - this.bassFreq) * gk;
+      const overlap = Math.max(1, p.grainDensity * p.grainSize);
+      this.norm = 1 / Math.sqrt(overlap);
+    }
+
+    spawn() {
+      const G = this.maxGrains;
+      let idx = -1;
+      for (let i = 0; i < G; i++) if (!this.gActive[i]) { idx = i; break; }
+      if (idx < 0) return;
+      const p = this.p, sr = this.sr, r = this.rng;
+      let semis = p.grainPitch + (r.next() * 2 - 1) * p.grainPitchSpread * 12;
+      const o = r.next();
+      if (o < p.grainOctave * 0.5) semis += 12; else if (o < p.grainOctave) semis -= 12;
+      const ratio = Math.pow(2, semis / 12);
+      const len = Math.max(64, Math.floor(p.grainSize * sr));
+      let delay = (p.grainPos + (r.next() * 2 - 1) * p.grainSpray * p.grainPos) * sr;
+      // keep the read head behind the write head for the whole life of the grain
+      const minD = len * Math.max(0, ratio - 1) + 4;
+      const maxD = this.bufLen - len * Math.max(0, 1 - ratio) - 4;
+      if (delay < minD) delay = minD;
+      if (delay > maxD) delay = maxD;
+      let pos = this.w - delay;
+      while (pos < 0) pos += this.bufLen;
+      const pan = (r.next() * 2 - 1) * 0.8;
+      const ang = (pan * 0.5 + 0.5) * Math.PI / 2;
+      this.gActive[idx] = 1; this.gPos[idx] = pos; this.gInc[idx] = ratio;
+      this.gAge[idx] = 0; this.gLen[idx] = len;
+      this.gL[idx] = Math.cos(ang); this.gR[idx] = Math.sin(ang);
+    }
+
+    process(outL, outR, n) {
+      const p = this.p, s = this.s, k = this.k, sr = this.sr;
+      const N = this.bufLen, buf = this.buf, G = this.maxGrains;
+      const spawnP = p.grainDensity / sr;
+      for (let i = 0; i < n; i++) {
+        if (this.ctrlCount-- <= 0) { this.ctrlCount = CTRL; this.ctrl(); }
+        s.droneLevel += (p.droneLevel - s.droneLevel) * k;
+        s.bassLevel += (p.bassLevel - s.bassLevel) * k;
+        s.subLevel += (p.subLevel - s.subLevel) * k;
+        s.grainMix += (p.grainMix - s.grainMix) * k;
+        s.master += (p.master - s.master) * k;
+        s.droneCutoff += (p.droneCutoff - s.droneCutoff) * k;
+        s.bassCutoff += (p.bassCutoff - s.bassCutoff) * k;
+        s.droneDetune += (p.droneDetune - s.droneDetune) * k;
+        s.grainSource += (p.grainSource - s.grainSource) * k;
+        s.lfoDepth += (p.lfoDepth - s.lfoDepth) * k;
+
+        // ---- drone
+        let dl = 0, dr = 0;
+        for (let o = 0; o < this.osc.length; o++) {
+          const os = this.osc[o];
+          os.phase += os.inc; if (os.phase >= 1) os.phase -= 1;
+          os.lfoPh += os.lfoInc; if (os.lfoPh >= 1) os.lfoPh -= 1;
+          const y = 2 * os.phase - 1 - polyblep(os.phase, os.inc);
+          dl += y * (0.7071 * (1 - p.droneSpread) + os.gl * p.droneSpread);
+          dr += y * (0.7071 * (1 - p.droneSpread) + os.gr * p.droneSpread);
+        }
+        dl = this.fL.run(dl * 0.28); dr = this.fR.run(dr * 0.28);
+        const droneMono = (dl + dr) * 0.5;
+
+        // ---- bass
+        const bf = this.bassFreq / sr;
+        this.subPh += bf; if (this.subPh >= 1) this.subPh -= 1;
+        this.sawPh += bf; if (this.sawPh >= 1) this.sawPh -= 1;
+        this.env += ((p.bassGate > 0.5 ? 1 : 0) - this.env) * (p.bassGate > 0.5 ? 0.004 : 0.0008) * (44100 / sr) * 8;
+        const sub = Math.sin(TWO_PI * this.subPh);
+        const saw = this.bassFilt.run((2 * this.sawPh - 1 - polyblep(this.sawPh, bf)) * 0.6);
+        let bass = (sub * s.subLevel + saw * 0.5) * this.env;
+        bass = Math.tanh(bass * p.bassDrive) * 0.8;
+
+        // ---- granular input: drone + bass harmonics (NOT the sub), high-passed
+        const src = (1 - s.grainSource) * droneMono * 2.2 + s.grainSource * saw * this.env * 1.6;
+        this.hpState += this.hpA * (src - this.hpState);
+        if (p.freeze < 0.5) {   // freeze = stop recording, grains keep replaying the captured history
+          buf[this.w] = src - this.hpState;
+          this.w++; if (this.w >= N) this.w = 0;
+        }
+
+        if (spawnP > 0 && this.rng.next() < spawnP) this.spawn();
+
+        let gl = 0, gr = 0, active = 0;
+        for (let g = 0; g < G; g++) {
+          if (!this.gActive[g]) continue;
+          active++;
+          const age = this.gAge[g], len = this.gLen[g];
+          if (age >= len) { this.gActive[g] = 0; continue; }
+          let pos = this.gPos[g];
+          let i0 = pos | 0;
+          const fr = pos - i0;
+          let i1 = i0 + 1; if (i1 >= N) i1 -= N;
+          const smp = buf[i0] + (buf[i1] - buf[i0]) * fr;
+          const win = WIN[((age / len) * WIN_N) | 0];
+          const v = smp * win;
+          gl += v * this.gL[g]; gr += v * this.gR[g];
+          pos += this.gInc[g]; if (pos >= N) pos -= N;
+          this.gPos[g] = pos; this.gAge[g] = age + 1;
+        }
+        this.activeGrains = active;
+        const wet = s.grainMix, ng = this.norm * 1.4;
+
+        const dry = s.droneLevel * (1 - 0.6 * wet);
+        let l = dl * dry * 2.2 + gl * wet * ng * s.droneLevel * 1.6 + bass * s.bassLevel;
+        let r = dr * dry * 2.2 + gr * wet * ng * s.droneLevel * 1.6 + bass * s.bassLevel;
+        outL[i] = Math.tanh(l * s.master * 1.2);
+        outR[i] = Math.tanh(r * s.master * 1.2);
+      }
+    }
+  }
+
+  root.HybridEngine = HybridEngine; root.Rng = Rng;
+  root.HYBRID_DEFAULTS = DEFAULTS;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+</script>
+<script id="exportjs">// export.js - game-sound export helpers: seamless loop render, one-shot render, WAV and ZIP writers.
+// Pure JS, no browser APIs (works in Node tests and in the page). Needs core.js loaded first.
+(function (root) {
+  const GAME_PRESETS = {
+    'Cave': { root: 41.2, droneLevel: .5, droneDetune: 6, droneDrift: .5, droneCutoff: 450, bassLevel: .5, subLevel: .7, bassCutoff: 250, bassDrive: 1.5, grainMix: .6, grainDensity: 10, grainSize: .3, grainPos: 2.5, grainSpray: .6, grainPitch: 0, grainPitchSpread: .03, grainOctave: .15, grainSource: .1 },
+    'Reactor hum': { root: 55, droneLevel: .5, droneDetune: 4, droneDrift: .15, droneCutoff: 1400, bassLevel: .7, subLevel: .8, bassCutoff: 500, bassDrive: 2.5, grainMix: .25, grainDensity: 40, grainSize: .05, grainPos: .4, grainSpray: .2, grainPitch: 0, grainPitchSpread: 0, grainOctave: 0, grainSource: .6 },
+    'Wasteland wind': { root: 65.4, droneLevel: .7, droneDetune: 22, droneDrift: 1.5, droneCutoff: 2500, bassLevel: .1, subLevel: .2, bassCutoff: 150, bassDrive: 1, grainMix: .85, grainDensity: 70, grainSize: .15, grainPos: 2, grainSpray: 1, grainPitch: 5, grainPitchSpread: .4, grainOctave: .4, grainSource: 0 },
+    'Creature rumble': { root: 41.2, droneLevel: .35, droneDetune: 12, droneDrift: .8, droneCutoff: 700, bassLevel: .9, subLevel: 1, bassCutoff: 220, bassDrive: 4, grainMix: .5, grainDensity: 25, grainSize: .09, grainPos: 1, grainSpray: .5, grainPitch: -7, grainPitchSpread: .15, grainOctave: .1, grainSource: .8 },
+    'Deep space': { root: 49, droneLevel: .6, droneDetune: 10, droneDrift: .6, droneCutoff: 3500, bassLevel: .6, subLevel: .8, bassCutoff: 350, bassDrive: 1.5, grainMix: .9, grainDensity: 40, grainSize: .18, grainPos: 2.8, grainSpray: .6, grainPitch: 12, grainPitchSpread: .08, grainOctave: .6, grainSource: .1 },
+    'Engine bay': { root: 73.4, droneLevel: .5, droneDetune: 3, droneDrift: .1, droneCutoff: 1000, bassLevel: .8, subLevel: .7, bassCutoff: 600, bassDrive: 3.5, grainMix: .35, grainDensity: 120, grainSize: .03, grainPos: .3, grainSpray: .1, grainPitch: 0, grainPitchSpread: .02, grainOctave: 0, grainSource: .7 }
+  };
+
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  // Loop length is snapped to a whole number of cycles of the root note, so the sub-bass
+  // lines up with itself at the seam (changes the length by well under one cycle, i.e. < 25 ms).
+  function snapLength(seconds, sr, rootHz) {
+    const cycles = Math.max(1, Math.round(seconds * rootHz));
+    return Math.round(cycles * sr / rootHz);
+  }
+
+  // o: { seconds, sr, loop, xfade, fade ('power'|'linear'), preroll, normalise, mono, tail }
+  async function renderClip(params, o, onProgress) {
+    const sr = o.sr, loop = !!o.loop;
+    const N = loop ? snapLength(o.seconds, sr, params.root) : Math.floor(o.seconds * sr);
+    const X = loop ? Math.min(Math.floor((o.xfade || 1.5) * sr), Math.floor(N / 3)) : 0;
+    const pre = Math.floor((o.preroll === undefined ? 4 : o.preroll) * sr);
+    const eng = new HybridEngine(sr, 96);
+    for (const k in params) eng.setParam(k, params[k]);
+    eng.setParam('freeze', 0);
+    for (const k in eng.s) if (k in params) eng.s[k] = params[k];
+    eng.bassFreq = params.root; eng.env = params.bassGate > 0.5 ? 1 : 0; eng.ctrl();
+
+    const B = 128, bl = new Float32Array(B), br = new Float32Array(B);
+    const T = N + X, rl = new Float32Array(T), rr = new Float32Array(T);
+    const total = pre + T; let done = 0, sinceYield = 0;
+    const step = async (n) => {
+      eng.process(bl, br, n); done += n; sinceYield += n;
+      if (sinceYield >= sr) { sinceYield = 0; if (onProgress) onProgress(done / total); await tick(); }
+    };
+    for (let p = 0; p < pre; p += B) await step(Math.min(B, pre - p));
+    for (let p = 0; p < T; p += B) { const n = Math.min(B, T - p); await step(n); rl.set(bl.subarray(0, n), p); rr.set(br.subarray(0, n), p); }
+
+    const L = new Float32Array(N), R = new Float32Array(N);
+    if (loop) {
+      // tonal sounds (strong sub) add up, so they need a straight-line blend; noisy sounds need equal-power
+      const mode = o.fade || (params.bassLevel * params.subLevel < 0.15 ? 'power' : 'linear');
+      for (let i = 0; i < N; i++) { L[i] = rl[i]; R[i] = rr[i]; }
+      for (let i = 0; i < X; i++) {
+        const t = i / X;
+        const sa = Math.sin(t * Math.PI / 2), sb = Math.cos(t * Math.PI / 2);
+        const a = mode === 'power' ? sa : mode === 'linear' ? t : (sa + t) / 2, b = mode === 'power' ? sb : mode === 'linear' ? 1 - t : (sb + 1 - t) / 2;
+        L[i] = rl[i] * a + rl[N + i] * b; R[i] = rr[i] * a + rr[N + i] * b;
+      }
+    } else {
+      L.set(rl.subarray(0, N)); R.set(rr.subarray(0, N));
+      const fin = Math.min(Math.floor(0.005 * sr), N), fout = Math.min(Math.floor((o.tail || Math.max(0.1, o.seconds * 0.15)) * sr), N);
+      for (let i = 0; i < fin; i++) { const g = 0.5 - 0.5 * Math.cos(Math.PI * i / fin); L[i] *= g; R[i] *= g; }
+      for (let i = 0; i < fout; i++) { const g = 0.5 + 0.5 * Math.cos(Math.PI * i / fout); L[N - fout + i] *= g; R[N - fout + i] *= g; }
+    }
+    let outL = L, outR = R;
+    if (o.mono) { outL = new Float32Array(N); for (let i = 0; i < N; i++) outL[i] = (L[i] + R[i]) * 0.5; outR = outL; }
+    if (o.normalise !== false) {
+      let pk = 0; for (let i = 0; i < N; i++) pk = Math.max(pk, Math.abs(outL[i]), Math.abs(outR[i]));
+      if (pk > 1e-6) { const g = 0.891 / pk; for (let i = 0; i < N; i++) { outL[i] *= g; if (outR !== outL) outR[i] *= g; } }
+    }
+    if (onProgress) onProgress(1);
+    return { L: outL, R: outR, sr, N, X, mono: !!o.mono, loop };
+  }
+
+  // How big is the jump at the loop point compared with a typical step between samples?
+  function seamCheck(L) {
+    const N = L.length; let sum = 0;
+    for (let i = 1; i < N; i++) sum += Math.abs(L[i] - L[i - 1]);
+    const typical = sum / (N - 1), jump = Math.abs(L[0] - L[N - 1]);
+    return { jump, typical, ratio: jump / (typical || 1e-9) };
+  }
+
+  function encodeWav(clip, bits) {
+    bits = bits === 24 ? 24 : 16;
+    const ch = clip.mono ? 1 : 2, n = clip.N, bps = bits / 8, dataLen = n * ch * bps;
+    const buf = new ArrayBuffer(44 + dataLen), dv = new DataView(buf);
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, 'RIFF'); dv.setUint32(4, 36 + dataLen, true); w(8, 'WAVE'); w(12, 'fmt ');
+    dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, ch, true);
+    dv.setUint32(24, clip.sr, true); dv.setUint32(28, clip.sr * ch * bps, true); dv.setUint16(32, ch * bps, true); dv.setUint16(34, bits, true);
+    w(36, 'data'); dv.setUint32(40, dataLen, true);
+    const rng = new Rng(7); let p = 44;
+    for (let i = 0; i < n; i++) {
+      for (let c = 0; c < ch; c++) {
+        const x = Math.max(-1, Math.min(1, c === 0 ? clip.L[i] : clip.R[i]));
+        if (bits === 16) {
+          const d = (rng.next() - rng.next());   // triangular dither, +/-1 LSB
+          dv.setInt16(p, Math.max(-32768, Math.min(32767, Math.round(x * 32767 + d))), true); p += 2;
+        } else {
+          const v = Math.max(-8388608, Math.min(8388607, Math.round(x * 8388607)));
+          dv.setUint8(p, v & 255); dv.setUint8(p + 1, (v >> 8) & 255); dv.setUint8(p + 2, (v >> 16) & 255); p += 3;
+        }
+      }
+    }
+    return new Uint8Array(buf);
+  }
+
+  // Minimal ZIP writer (stored, no compression). The page's download feature accepts .zip but not .wav.
+  let crcTable = null;
+  function crc32(u8) {
+    if (!crcTable) { crcTable = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; crcTable[n] = c >>> 0; } }
+    let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = crcTable[(c ^ u8[i]) & 255] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+  function makeZip(name, data) {
+    const nb = []; for (let i = 0; i < name.length; i++) nb.push(name.charCodeAt(i) & 127);
+    const crc = crc32(data), size = data.length, L = 30 + nb.length, C = 46 + nb.length;
+    const out = new Uint8Array(L + size + C + 22), dv = new DataView(out.buffer);
+    const time = 0, date = ((2026 - 1980) << 9) | (11 << 5) | 25;
+    dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0, true); dv.setUint16(8, 0, true);
+    dv.setUint16(10, time, true); dv.setUint16(12, date, true); dv.setUint32(14, crc, true); dv.setUint32(18, size, true); dv.setUint32(22, size, true);
+    dv.setUint16(26, nb.length, true); dv.setUint16(28, 0, true); out.set(nb, 30); out.set(data, L);
+    const c0 = L + size;
+    dv.setUint32(c0, 0x02014b50, true); dv.setUint16(c0 + 4, 20, true); dv.setUint16(c0 + 6, 20, true); dv.setUint16(c0 + 8, 0, true); dv.setUint16(c0 + 10, 0, true);
+    dv.setUint16(c0 + 12, time, true); dv.setUint16(c0 + 14, date, true); dv.setUint32(c0 + 16, crc, true); dv.setUint32(c0 + 20, size, true); dv.setUint32(c0 + 24, size, true);
+    dv.setUint16(c0 + 28, nb.length, true); dv.setUint32(c0 + 42, 0, true); out.set(nb, c0 + 46);
+    const e0 = c0 + C;
+    dv.setUint32(e0, 0x06054b50, true); dv.setUint16(e0 + 8, 1, true); dv.setUint16(e0 + 10, 1, true); dv.setUint32(e0 + 12, C, true); dv.setUint32(e0 + 16, L + size, true);
+    return out;
+  }
+
+  root.GAME_PRESETS = GAME_PRESETS; root.renderClip = renderClip; root.seamCheck = seamCheck;
+  root.encodeWav = encodeWav; root.makeZip = makeZip; root.snapLength = snapLength;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+</script>
+<script>
+"use strict";
+const VERSION = '0.2.0';
+const SPEC = [
+  ['drone','Drone',[
+    ['droneLevel','Level',0,1,0.01],['droneDetune','Detune (cents)',0,40,0.5],['droneDrift','Drift',0,2,0.01],
+    ['droneCutoff','Filter (Hz)',150,6000,1,true],['droneSpread','Stereo spread',0,1,0.01]]],
+  ['bass','Bass',[
+    ['bassLevel','Level',0,1,0.01],['subLevel','Sub sine',0,1,0.01],['bassCutoff','Filter (Hz)',60,2000,1,true],
+    ['bassDrive','Drive',0.5,8,0.05],['glide','Glide (s)',0.005,1,0.005,true]]],
+  ['grain','Granular',[
+    ['grainMix','Mix',0,1,0.01],['grainDensity','Density (grains/s)',1,200,1,true],['grainSize','Grain size (s)',0.01,0.5,0.005,true],
+    ['grainPos','Buffer position (s back)',0.05,3.8,0.01],['grainSpray','Spray',0,1,0.01],['grainPitch','Pitch (semitones)',-24,24,1],
+    ['grainPitchSpread','Pitch scatter',0,1,0.01],['grainOctave','Octave jumps',0,1,0.01],['grainSource','Source: drone to bass',0,1,0.01]]],
+  ['lfo','Slow filter movement',[
+    ['lfoRate','Speed (Hz)',0.02,5,0.01,true],['lfoDepth','Depth',0,1,0.01],
+    ['lfoDrone','Amount on drone',0,1,0.01],['lfoBass','Amount on bass',0,1,0.01]]],
+  ['master','Output',[['master','Master',0,1,0.01]]]
+];
+const ROOTS = [['Very low',41.2],['Low',49],['Mid-low',55],['Mid',65.4],['Higher',73.4]];
+
+const coreSrc = document.getElementById('core').textContent;
+const workletSrc = coreSrc + `
+class HybridProc extends AudioWorkletProcessor {
+  constructor() { super(); this.e = new HybridEngine(sampleRate, 96); this.n = 0;
+    this.port.onmessage = (m) => { const d = m.data; if (d.set) for (const k in d.set) this.e.setParam(k, d.set[k]); }; }
+  process(inputs, outputs) { const o = outputs[0]; this.e.process(o[0], o[1] || o[0], o[0].length);
+    if ((this.n++ & 63) === 0) this.port.postMessage({ g: this.e.activeGrains }); return true; }
+}
+registerProcessor('hybrid-proc', HybridProc);`;
+
+const params = Object.assign({}, HYBRID_DEFAULTS_PLACEHOLDER());
+const BASE = Object.assign({}, params);   // starting values; presets reset the slow filter movement to these
+function HYBRID_DEFAULTS_PLACEHOLDER() { // evaluate core once on the main thread just to read defaults
+  const fn = new Function(coreSrc + '; return HYBRID_DEFAULTS;'); return fn();
+}
+
+let liveGain = null, ctx = null, node = null, spNode = null, engine = null, analyser = null, mode = '', grains = 0, frozen = false, avgMs = 0;
+const $ = (id) => document.getElementById(id);
+const sliders = {};
+
+function send(k, v) {
+  params[k] = v;
+  if (node) node.port.postMessage({ set: { [k]: v } });
+  if (engine) engine.setParam(k, v);
+}
+function toSlider(def, v) { return def[5] ? Math.log(v / def[2]) / Math.log(def[3] / def[2]) : (v - def[2]) / (def[3] - def[2]); }
+function fromSlider(def, t) { return def[5] ? def[2] * Math.pow(def[3] / def[2], t) : def[2] + t * (def[3] - def[2]); }
+function fmt(def, v) { return Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2); }
+
+function buildUI() {
+  const host = $('controls');
+  for (const [cls, title, list] of SPEC) {
+    const p = document.createElement('div'); p.className = 'panel ' + cls; p.innerHTML = '<h2>' + title + '</h2>'; host.appendChild(p);
+    for (const def of list) {
+      const [key, label] = def;
+      const lab = document.createElement('label'); lab.innerHTML = '<span>' + label + '</span><b></b>';
+      const inp = document.createElement('input'); inp.type = 'range'; inp.min = 0; inp.max = 1000; inp.step = 1;
+      inp.addEventListener('input', () => { const v = fromSlider(def, inp.value / 1000); lab.lastChild.textContent = fmt(def, v); send(key, v); });
+      p.appendChild(lab); p.appendChild(inp); sliders[key] = { def, inp, lab };
+    }
+  }
+  refreshSliders();
+  const pr = $('presets');
+  for (const name in GAME_PRESETS) { const b = document.createElement('button'); b.textContent = name; b.onclick = () => { $('presets').dataset.last = name; for (const k of ['lfoRate','lfoDepth','lfoDrone','lfoBass']) send(k, BASE[k]); for (const k in GAME_PRESETS[name]) send(k, GAME_PRESETS[name][k]); refreshSliders(); refreshRoots(); }; pr.appendChild(b); }
+  const rr = $('roots');
+  for (const [n, hz] of ROOTS) { const b = document.createElement('button'); b.textContent = n; b.dataset.hz = hz; b.onclick = () => { send('root', hz); refreshRoots(); }; rr.appendChild(b); }
+  refreshRoots();
+  $('gate').onclick = (e) => { const on = params.bassGate < 0.5; send('bassGate', on ? 1 : 0); e.target.textContent = 'Sub rumble: ' + (on ? 'on' : 'off'); e.target.classList.toggle('on', on); };
+  $('freeze').onclick = (e) => { frozen = !frozen; send('freeze', frozen ? 1 : 0); e.target.classList.toggle('on', frozen); e.target.textContent = frozen ? 'Texture frozen' : 'Freeze texture'; };
+}
+function refreshSliders() { for (const k in sliders) { const { def, inp, lab } = sliders[k]; inp.value = Math.round(toSlider(def, params[k]) * 1000); lab.lastChild.textContent = fmt(def, params[k]); } }
+function refreshRoots() { for (const b of $('roots').children) b.classList.toggle('on', Math.abs(+b.dataset.hz - params.root) < 0.5); }
+
+async function start() {
+  if (ctx) { if (ctx.state === 'suspended') await ctx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  ctx = new AC({ latencyHint: 'interactive' });
+  const master = ctx.createGain(); master.gain.value = 1; liveGain = master;
+  analyser = ctx.createAnalyser(); analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.8;
+  master.connect(analyser); analyser.connect(ctx.destination);
+  try {
+    if (!ctx.audioWorklet) throw new Error('no audioWorklet');
+    const url = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
+    await ctx.audioWorklet.addModule(url);
+    node = new AudioWorkletNode(ctx, 'hybrid-proc', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    node.port.onmessage = (m) => { if (m.data.g !== undefined) grains = m.data.g; };
+    node.connect(master);
+    for (const k in params) node.port.postMessage({ set: { [k]: params[k] } });
+    mode = 'AudioWorklet (audio thread)';
+  } catch (err) {
+    engine = new HybridEngine(ctx.sampleRate, 96);
+    for (const k in params) engine.setParam(k, params[k]);
+    spNode = ctx.createScriptProcessor(1024, 0, 2);
+    spNode.onaudioprocess = (e) => {
+      const t0 = performance.now();
+      engine.process(e.outputBuffer.getChannelData(0), e.outputBuffer.getChannelData(1), e.outputBuffer.length);
+      const ms = performance.now() - t0; avgMs += (ms - avgMs) * 0.05; grains = engine.activeGrains;
+    };
+    spNode.connect(master);
+    mode = 'ScriptProcessor fallback (main thread): ' + err.message;
+  }
+  $('start').textContent = 'Audio running (tap to resume if it stops)';
+  draw();
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  const c = $('spec'), g = c.getContext('2d'), W = c.width, H = c.height;
+  const bins = new Uint8Array(analyser.frequencyBinCount); analyser.getByteFrequencyData(bins);
+  g.fillStyle = '#0a0d12'; g.fillRect(0, 0, W, H);
+  const nyq = ctx.sampleRate / 2, lo = 25, hi = 8000;
+  g.beginPath();
+  for (let x = 0; x < W; x++) {
+    const f = lo * Math.pow(hi / lo, x / W), i = Math.min(bins.length - 1, Math.round(f / nyq * bins.length));
+    const y = H - (bins[i] / 255) * H;
+    x ? g.lineTo(x, y) : g.moveTo(x, y);
+  }
+  g.strokeStyle = '#7be0a4'; g.lineWidth = 2; g.stroke();
+  g.fillStyle = '#8a93a3'; g.font = '18px system-ui';
+  for (const f of [50, 100, 500, 1000, 5000]) { const x = Math.log(f / lo) / Math.log(hi / lo) * W; g.fillRect(x, H - 14, 1, 14); g.fillText(f >= 1000 ? f / 1000 + 'k' : f, x + 3, H - 16); }
+  $('status').textContent = mode + ' | ' + Math.round(ctx.sampleRate / 1000 * 10) / 10 + ' kHz | active grains: ' + grains +
+    (spNode ? ' | cost: ' + avgMs.toFixed(2) + ' ms per ' + (1024 / ctx.sampleRate * 1000).toFixed(1) + ' ms block' : '') +
+    (ctx.baseLatency ? ' | base latency: ' + (ctx.baseLatency * 1000).toFixed(0) + ' ms' : '');
+}
+
+
+// ---- export ----
+let lastClip = null, auditionSrc = null, dl = null;
+(typeof claude !== 'undefined' && claude.use ? claude.use('downloads') : Promise.resolve(null)).then((d) => { dl = d; if (!d) $('save').style.display = 'none'; }).catch(() => { $('save').style.display = 'none'; });
+function currentParams() { return Object.assign({}, params, { freeze: 0 }); }
+function stopAudition() { if (auditionSrc) { try { auditionSrc.stop(); } catch (e) {} auditionSrc = null; } if (liveGain) liveGain.gain.value = 1; $('audition').textContent = 'Play the render (loops)'; }
+$('render').addEventListener('click', async () => {
+  stopAudition(); const btn = $('render'); btn.disabled = true; $('audition').disabled = true; $('save').disabled = true;
+  const o = { seconds: +$('xLen').value, sr: +$('xRate').value, loop: $('xType').value === 'loop', mono: $('xCh').value === '1', normalise: $('xNorm').value === '1' };
+  try {
+    const t0 = performance.now();
+    lastClip = await renderClip(currentParams(), o, (f) => { btn.textContent = 'Rendering... ' + Math.round(f * 100) + '%'; });
+    const sc = seamCheck(lastClip.L), secs = (performance.now() - t0) / 1000;
+    $('result').textContent = 'Done in ' + secs.toFixed(1) + ' s: ' + (lastClip.N / lastClip.sr).toFixed(2) + ' s, ' + (o.mono ? 'mono' : 'stereo') + ', ' + $('xBits').value + '-bit.' +
+      (o.loop ? ' Loop join check: the jump at the join is ' + sc.ratio.toFixed(1) + 'x a normal sample step (under about 3x means no click).' : ' Fades in over 5 ms and fades out at the end.');
+    $('audition').disabled = false; $('save').disabled = false;
+  } catch (e) { $('result').textContent = 'Render failed: ' + (e && e.message || e); }
+  btn.disabled = false; btn.textContent = 'Render';
+});
+$('audition').addEventListener('click', async () => {
+  if (!lastClip) return;
+  if (auditionSrc) { stopAudition(); return; }
+  if (!ctx) await start();
+  if (ctx.state === 'suspended') await ctx.resume();
+  const b = ctx.createBuffer(lastClip.mono ? 1 : 2, lastClip.N, lastClip.sr);
+  b.copyToChannel(lastClip.L, 0); if (!lastClip.mono) b.copyToChannel(lastClip.R, 1);
+  const s = ctx.createBufferSource(); s.buffer = b; s.loop = lastClip.loop; s.connect(ctx.destination);
+  s.onended = () => { if (auditionSrc === s) stopAudition(); };
+  if (liveGain) liveGain.gain.value = 0;
+  s.start(); auditionSrc = s; $('audition').textContent = 'Stop';
+});
+$('save').addEventListener('click', async () => {
+  if (!lastClip || !dl) return;
+  const bits = +$('xBits').value, name = ($('presets').dataset.last || 'atmosphere').replace(/[^a-z0-9]+/gi, '_').toLowerCase() + (lastClip.loop ? '_loop' : '_oneshot') + '_v' + VERSION.replace(/\./g, '_');
+  try { await dl.save({ filename: name + '.zip', data: makeZip(name + '.wav', encodeWav(lastClip, bits)) }); $('result').textContent += ' Saved.'; }
+  catch (e) { $('result').textContent += ' Not saved (' + (e && e.code || 'cancelled') + ').'; }
+});
+
+$('start').addEventListener('click', start);
+buildUI();
+
+// ---- self-test (used by the automated browser check: open with #selftest) ----
+async function selfTest() {
+  const out = $('selftest'); const res = {};
+  try {
+    const SR = 48000, SECONDS = 10;
+    const oac = new OfflineAudioContext(2, SR * SECONDS, SR);
+    const url = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
+    await oac.audioWorklet.addModule(url);
+    const n = new AudioWorkletNode(oac, 'hybrid-proc', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    n.connect(oac.destination);
+    const t0 = performance.now(); const buf = await oac.startRendering(); const ms = performance.now() - t0;
+    const L = buf.getChannelData(0), R = buf.getChannelData(1);
+    let peak = 0, sum = 0, nan = 0;
+    for (let i = 0; i < L.length; i++) { const a = L[i], b = R[i]; if (!isFinite(a) || !isFinite(b)) nan++; peak = Math.max(peak, Math.abs(a), Math.abs(b)); sum += a * a + b * b; }
+    res.workletOfflineRender = { seconds: SECONDS, wall_ms: Math.round(ms), realtime_factor: +(SECONDS * 1000 / ms).toFixed(1), peak: +peak.toFixed(3), rms: +Math.sqrt(sum / (2 * L.length)).toFixed(3), nan };
+    // same patch on the main thread for comparison
+    const e = new HybridEngine(SR, 96), bl = new Float32Array(128), br = new Float32Array(128); let s2 = 0, c = 0;
+    const t1 = performance.now(); for (let i = 0; i < SR * SECONDS; i += 128) { e.process(bl, br, 128); for (let j = 0; j < 128; j++) { s2 += bl[j] * bl[j] + br[j] * br[j]; c++; } }
+    res.mainThreadSameCode = { wall_ms: Math.round(performance.now() - t1), rms: +Math.sqrt(s2 / (2 * c)).toFixed(3) };
+    const clip = await renderClip(Object.assign({}, HYBRID_DEFAULTS), { seconds: 3, sr: 44100, loop: true });
+    const wav = encodeWav(clip, 16), zip = makeZip('t.wav', wav);
+    res.exportCheck = { loopSec: +(clip.N / 44100).toFixed(3), seamRatio: +seamCheck(clip.L).ratio.toFixed(2), wavBytes: wav.length, zipBytes: zip.length, wavHeader: String.fromCharCode(wav[0], wav[1], wav[2], wav[3]), zipHeader: zip[0] + ',' + zip[1] };
+    res.ua = navigator.userAgent; res.hasAudioWorklet = !!(window.AudioContext && AudioContext.prototype.hasOwnProperty('audioWorklet'));
+    res.ok = nan === 0 && peak > 0.05 && peak <= 1;
+  } catch (err) { res.error = String(err && err.stack || err); res.ok = false; }
+  out.textContent = 'SELFTEST ' + JSON.stringify(res);
+  document.title = res.ok ? 'SELFTEST_OK' : 'SELFTEST_FAIL';
+}
+if (location.hash === '#selftest') selfTest();
+</script>
+</body>
+</html>
